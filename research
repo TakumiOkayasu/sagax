@@ -1,0 +1,283 @@
+#!/bin/bash
+#===============================================================================
+# research - Perplexity検索ツール
+#
+# Usage:
+#   research "調査内容"              # 軽い検索(デフォルト)
+#   research -d "調査内容"           # Deep Research(徹底調査)
+#   echo "調査内容" | research
+#
+# Environment:
+#   PERPLEXITY_API_KEY - Required (or set in ~/.config/api-tools/.env)
+#   RESEARCH_MODEL     - Optional (default: sonar)
+#
+# Exit codes:
+#   0 - Success
+#   1 - General error
+#   2 - Invalid arguments
+#   3 - Missing API key
+#   4 - API error
+#   5 - Network error
+#===============================================================================
+set -euo pipefail
+
+#-------------------------------------------------------------------------------
+# Constants
+#-------------------------------------------------------------------------------
+readonly VERSION="1.1.0"
+readonly CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/api-tools"
+readonly ENV_FILE="${CONFIG_DIR}/.env"
+
+readonly API_ENDPOINT="https://api.perplexity.ai/chat/completions"
+
+readonly MODEL_DEEP="sonar-deep-research"
+readonly MODEL_SONAR="sonar"
+readonly MODEL_REASONING="sonar-reasoning"
+
+#-------------------------------------------------------------------------------
+# Load environment
+#-------------------------------------------------------------------------------
+if [[ -f "$ENV_FILE" ]]; then
+    # shellcheck source=/dev/null
+    source "$ENV_FILE"
+fi
+
+readonly DEFAULT_MODEL="${RESEARCH_MODEL:-$MODEL_SONAR}"
+
+#-------------------------------------------------------------------------------
+# Global variables
+#-------------------------------------------------------------------------------
+model="$DEFAULT_MODEL"
+query=""
+show_citations=true
+
+#-------------------------------------------------------------------------------
+# Functions
+#-------------------------------------------------------------------------------
+
+err() {
+    printf "\e[31m[ERROR]\e[0m %s\n" "$1" >&2
+}
+
+info() {
+    printf "\e[36m[INFO]\e[0m %s\n" "$1" >&2
+}
+
+usage() {
+    cat << EOF >&2
+Usage: research [OPTIONS] [QUERY]
+
+Options:
+    -d, --deep          Use Deep Research (thorough, slower, ~\$0.15-0.50/query)
+    -m, --model MODEL   Model to use (sonar|deep|reasoning) [default: sonar]
+    -q, --quiet         Hide citations
+    -h, --help          Show this help
+    -v, --version       Show version
+
+Models:
+    sonar     - Quick search (default, fast, ~\$0.01-0.05/query)
+    deep      - Deep research (thorough, slower, ~\$0.15-0.50/query)
+    reasoning - Reasoning-focused search
+
+Examples:
+    research "TypeScript 5.4 新機能"
+    research -d "2024年のRust非同期ランタイムの徹底比較"
+    cat requirements.txt | research "依存関係を分析して"
+EOF
+}
+
+version() {
+    echo "research v${VERSION}"
+}
+
+resolve_model() {
+    case "$1" in
+        deep|d)       echo "$MODEL_DEEP" ;;
+        sonar|s)      echo "$MODEL_SONAR" ;;
+        reasoning|r)  echo "$MODEL_REASONING" ;;
+        sonar-*)      echo "$1" ;;
+        *)
+            err "Unknown model: $1 (use: deep, sonar, reasoning)"
+            return 2
+            ;;
+    esac
+}
+
+validate_env() {
+    if [[ -z "${PERPLEXITY_API_KEY:-}" ]]; then
+        err "PERPLEXITY_API_KEY is not set"
+        cat << EOF >&2
+
+Create config file:
+  mkdir -p ~/.config/api-tools
+  echo 'PERPLEXITY_API_KEY="pplx-xxxxx"' >> ~/.config/api-tools/.env
+  chmod 600 ~/.config/api-tools/.env
+
+Or run: api-tools-install
+EOF
+        return 3
+    fi
+
+    for cmd in curl jq; do
+        if ! command -v "$cmd" &> /dev/null; then
+            err "Required command not found: $cmd"
+            return 1
+        fi
+    done
+}
+
+parse_args() {
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -d|--deep)
+                model="$MODEL_DEEP"
+                shift
+                ;;
+            -m|--model)
+                [[ -z "${2:-}" ]] && { err "Model name required"; return 2; }
+                model=$(resolve_model "$2") || return $?
+                shift 2
+                ;;
+            -q|--quiet)
+                show_citations=false
+                shift
+                ;;
+            -h|--help)
+                usage
+                exit 0
+                ;;
+            -v|--version)
+                version
+                exit 0
+                ;;
+            --)
+                shift
+                query="$*"
+                break
+                ;;
+            -*)
+                err "Unknown option: $1"
+                usage
+                return 2
+                ;;
+            *)
+                query="$*"
+                break
+                ;;
+        esac
+    done
+}
+
+read_query() {
+    local stdin_data=""
+
+    if [[ ! -t 0 ]]; then
+        stdin_data=$(cat)
+    fi
+
+    if [[ -n "$stdin_data" && -n "$query" ]]; then
+        query="${query}
+
+${stdin_data}"
+    elif [[ -n "$stdin_data" ]]; then
+        query="$stdin_data"
+    fi
+
+    if [[ -z "$query" ]]; then
+        err "No query provided"
+        usage
+        return 2
+    fi
+}
+
+build_request() {
+    jq -nc \
+        --arg model "$model" \
+        --arg query "$query" \
+        '{
+            model: $model,
+            messages: [{role: "user", content: $query}]
+        }'
+}
+
+call_api() {
+    local response http_code body
+
+    if [[ "$model" == "$MODEL_DEEP" ]]; then
+        info "Deep Research実行中... (数分かかる場合があります)"
+    fi
+
+    response=$(curl -sS -w "\n%{http_code}" "$API_ENDPOINT" \
+        -H "Authorization: Bearer ${PERPLEXITY_API_KEY}" \
+        -H "Content-Type: application/json" \
+        -d "$(build_request)" 2>&1) || {
+        err "Network error: Failed to connect to API"
+        return 5
+    }
+
+    http_code=$(echo "$response" | tail -n1)
+    body=$(echo "$response" | sed '$d')
+
+    case "$http_code" in
+        200)
+            local content
+            content=$(echo "$body" | jq -r '.choices[0].message.content // empty')
+
+            if [[ -z "$content" ]]; then
+                err "Empty response from API"
+                return 4
+            fi
+
+            echo "$content"
+
+            if [[ "$show_citations" == true ]]; then
+                local citations
+                citations=$(echo "$body" | jq -r '.citations[]? // empty' 2>/dev/null)
+
+                if [[ -n "$citations" ]]; then
+                    echo "" >&2
+                    info "引用元:"
+                    echo "$citations" | while IFS= read -r url; do
+                        echo "  - $url" >&2
+                    done
+                fi
+            fi
+            ;;
+        400)
+            err "Bad request: $(echo "$body" | jq -r '.error.message // .error // "Invalid request"')"
+            return 4
+            ;;
+        401)
+            err "Authentication failed: Invalid API key"
+            return 3
+            ;;
+        403)
+            err "Access denied (Pro subscription required for deep research?)"
+            return 4
+            ;;
+        429)
+            err "Rate limited: Too many requests"
+            return 4
+            ;;
+        500|502|503)
+            err "Server error ($http_code): API temporarily unavailable"
+            return 5
+            ;;
+        *)
+            err "Unexpected response ($http_code): $(echo "$body" | jq -r '.error.message // .error // "Unknown error"')"
+            return 4
+            ;;
+    esac
+}
+
+#-------------------------------------------------------------------------------
+# Main
+#-------------------------------------------------------------------------------
+main() {
+    parse_args "$@"
+    validate_env
+    read_query
+    call_api
+}
+
+main "$@"

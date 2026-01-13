@@ -1,0 +1,260 @@
+#!/bin/bash
+#===============================================================================
+# consult - Claude Sonnet壁打ちツール
+#
+# Usage:
+#   consult "質問内容"
+#   consult -m opus "質問内容"
+#   echo "質問内容" | consult
+#   cat file.txt | consult
+#
+# Environment:
+#   ANTHROPIC_API_KEY  - Required (or set in ~/.config/api-tools/.env)
+#   CONSULT_MODEL      - Optional (default: claude-sonnet-4-5-20250929)
+#   CONSULT_MAX_TOKENS - Optional (default: 8192)
+#
+# Exit codes:
+#   0 - Success
+#   1 - General error
+#   2 - Invalid arguments
+#   3 - Missing API key
+#   4 - API error
+#   5 - Network error
+#===============================================================================
+set -euo pipefail
+
+#-------------------------------------------------------------------------------
+# Constants
+#-------------------------------------------------------------------------------
+readonly VERSION="1.0.0"
+readonly CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/api-tools"
+readonly ENV_FILE="${CONFIG_DIR}/.env"
+
+readonly API_ENDPOINT="https://api.anthropic.com/v1/messages"
+readonly API_VERSION="2023-06-01"
+
+readonly MODEL_SONNET="claude-sonnet-4-5-20250929"
+readonly MODEL_OPUS="claude-opus-4-5-20251101"
+readonly MODEL_HAIKU="claude-haiku-4-5-20251001"
+
+#-------------------------------------------------------------------------------
+# Load environment
+#-------------------------------------------------------------------------------
+if [[ -f "$ENV_FILE" ]]; then
+    # shellcheck source=/dev/null
+    source "$ENV_FILE"
+fi
+
+readonly DEFAULT_MODEL="${CONSULT_MODEL:-$MODEL_SONNET}"
+readonly DEFAULT_MAX_TOKENS="${CONSULT_MAX_TOKENS:-8192}"
+
+#-------------------------------------------------------------------------------
+# Global variables
+#-------------------------------------------------------------------------------
+model="$DEFAULT_MODEL"
+max_tokens="$DEFAULT_MAX_TOKENS"
+query=""
+
+#-------------------------------------------------------------------------------
+# Functions
+#-------------------------------------------------------------------------------
+
+err() {
+    printf "\e[31m[ERROR]\e[0m %s\n" "$1" >&2
+}
+
+info() {
+    printf "\e[36m[INFO]\e[0m %s\n" "$1" >&2
+}
+
+usage() {
+    cat << EOF >&2
+Usage: consult [OPTIONS] [QUERY]
+
+Options:
+    -m, --model MODEL   Model to use (sonnet|opus|haiku) [default: sonnet]
+    -t, --tokens NUM    Max tokens [default: $DEFAULT_MAX_TOKENS]
+    -h, --help          Show this help
+    -v, --version       Show version
+
+Examples:
+    consult "Rustの所有権について説明して"
+    consult -m opus "複雑なアーキテクチャ設計の相談"
+    echo "コードレビューして" | consult
+    cat error.log | consult "このエラーの原因は?"
+EOF
+}
+
+version() {
+    echo "consult v${VERSION}"
+}
+
+resolve_model() {
+    case "$1" in
+        sonnet|s)  echo "$MODEL_SONNET" ;;
+        opus|o)    echo "$MODEL_OPUS" ;;
+        haiku|h)   echo "$MODEL_HAIKU" ;;
+        claude-*)  echo "$1" ;;
+        *)
+            err "Unknown model: $1 (use: sonnet, opus, haiku)"
+            return 2
+            ;;
+    esac
+}
+
+validate_env() {
+    if [[ -z "${ANTHROPIC_API_KEY:-}" ]]; then
+        err "ANTHROPIC_API_KEY is not set"
+        cat << EOF >&2
+
+Create config file:
+  mkdir -p ~/.config/api-tools
+  echo 'ANTHROPIC_API_KEY="sk-ant-api03-xxxxx"' >> ~/.config/api-tools/.env
+  chmod 600 ~/.config/api-tools/.env
+
+Or run: api-tools-install
+EOF
+        return 3
+    fi
+
+    for cmd in curl jq; do
+        if ! command -v "$cmd" &> /dev/null; then
+            err "Required command not found: $cmd"
+            return 1
+        fi
+    done
+}
+
+parse_args() {
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -m|--model)
+                [[ -z "${2:-}" ]] && { err "Model name required"; return 2; }
+                model=$(resolve_model "$2") || return $?
+                shift 2
+                ;;
+            -t|--tokens)
+                [[ -z "${2:-}" ]] && { err "Token count required"; return 2; }
+                max_tokens="$2"
+                shift 2
+                ;;
+            -h|--help)
+                usage
+                exit 0
+                ;;
+            -v|--version)
+                version
+                exit 0
+                ;;
+            --)
+                shift
+                query="$*"
+                break
+                ;;
+            -*)
+                err "Unknown option: $1"
+                usage
+                return 2
+                ;;
+            *)
+                query="$*"
+                break
+                ;;
+        esac
+    done
+}
+
+read_query() {
+    local stdin_data=""
+
+    if [[ ! -t 0 ]]; then
+        stdin_data=$(cat)
+    fi
+
+    if [[ -n "$stdin_data" && -n "$query" ]]; then
+        query="${query}
+
+${stdin_data}"
+    elif [[ -n "$stdin_data" ]]; then
+        query="$stdin_data"
+    fi
+
+    if [[ -z "$query" ]]; then
+        err "No query provided"
+        usage
+        return 2
+    fi
+}
+
+build_request() {
+    jq -nc \
+        --arg model "$model" \
+        --argjson max_tokens "$max_tokens" \
+        --arg query "$query" \
+        '{
+            model: $model,
+            max_tokens: $max_tokens,
+            messages: [{role: "user", content: $query}]
+        }'
+}
+
+call_api() {
+    local response http_code body
+
+    response=$(curl -sS -w "\n%{http_code}" "$API_ENDPOINT" \
+        -H "x-api-key: ${ANTHROPIC_API_KEY}" \
+        -H "anthropic-version: ${API_VERSION}" \
+        -H "content-type: application/json" \
+        -d "$(build_request)" 2>&1) || {
+        err "Network error: Failed to connect to API"
+        return 5
+    }
+
+    http_code=$(echo "$response" | tail -n1)
+    body=$(echo "$response" | sed '$d')
+
+    case "$http_code" in
+        200)
+            echo "$body" | jq -r '.content[0].text // empty' || {
+                err "Failed to parse response"
+                return 4
+            }
+            ;;
+        400)
+            err "Bad request: $(echo "$body" | jq -r '.error.message // "Invalid request"')"
+            return 4
+            ;;
+        401)
+            err "Authentication failed: Invalid API key"
+            return 3
+            ;;
+        403)
+            err "Access denied: $(echo "$body" | jq -r '.error.message // "Forbidden"')"
+            return 4
+            ;;
+        429)
+            err "Rate limited: Too many requests"
+            return 4
+            ;;
+        500|502|503)
+            err "Server error ($http_code): API temporarily unavailable"
+            return 5
+            ;;
+        *)
+            err "Unexpected response ($http_code): $(echo "$body" | jq -r '.error.message // "Unknown error"')"
+            return 4
+            ;;
+    esac
+}
+
+#-------------------------------------------------------------------------------
+# Main
+#-------------------------------------------------------------------------------
+main() {
+    parse_args "$@"
+    validate_env
+    read_query
+    call_api
+}
+
+main "$@"
